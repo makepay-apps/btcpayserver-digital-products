@@ -43,6 +43,27 @@ public sealed class StorefrontFlowTests
     }
 
     [Fact]
+    public void Legacy_order_access_requires_an_opaque_token_or_the_authenticated_buyer()
+    {
+        var service = new CustomerAccessService(Protection());
+        var digitalOrder = new DigitalOrder { StoreId = "store-a", BuyerEmail = "buyer@example.com" };
+        var licenseOrder = new LicenseOrder { StoreId = "store-a", BuyerEmail = "buyer@example.com" };
+        var digitalToken = service.CreateOrderAccess(digitalOrder);
+        var licenseToken = service.CreateOrderAccess(licenseOrder);
+
+        Assert.True(service.CanAccess(digitalOrder, digitalToken));
+        Assert.True(service.CanAccess(licenseOrder, licenseToken));
+        Assert.True(service.CanAccess(digitalOrder, null, "BUYER@example.com"));
+        Assert.True(service.CanAccess(licenseOrder, null, "buyer@example.com"));
+        Assert.False(service.CanAccess(digitalOrder, null));
+        Assert.False(service.CanAccess(licenseOrder, null));
+        Assert.False(service.CanAccess(digitalOrder, licenseToken));
+        Assert.False(service.CanAccess(licenseOrder, digitalToken));
+        Assert.Equal(digitalToken, service.RecoverOrderAccess(digitalOrder));
+        Assert.Equal(licenseToken, service.RecoverOrderAccess(licenseOrder));
+    }
+
+    [Fact]
     public void Cart_cookie_is_encrypted_scoped_and_normalized()
     {
         var service = new DigitalCartService(Protection());

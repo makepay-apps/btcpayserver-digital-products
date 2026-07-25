@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Models;
+using BTCPayServer.Plugins.MakePay.LicenseManager.Models;
 using Microsoft.AspNetCore.DataProtection;
 
 namespace BTCPayServer.Plugins.MakePay.DigitalProducts.Services;
@@ -56,24 +57,69 @@ public sealed class CustomerAccessService(IDataProtectionProvider protection)
 
     public string CreateCheckoutAccess(DigitalCheckout checkout)
     {
-        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        checkout.PublicAccessTokenHash = DownloadTokenService.Hash(token);
-        checkout.ProtectedPublicAccessToken = _checkout.Protect(token);
+        var token = CreatePublicAccessToken(out var hash, out var protectedToken);
+        checkout.PublicAccessTokenHash = hash;
+        checkout.ProtectedPublicAccessToken = protectedToken;
+        return token;
+    }
+
+    public string CreateOrderAccess(DigitalOrder order)
+    {
+        var token = CreatePublicAccessToken(out var hash, out var protectedToken);
+        order.PublicAccessTokenHash = hash;
+        order.ProtectedPublicAccessToken = protectedToken;
+        return token;
+    }
+
+    public string CreateOrderAccess(LicenseOrder order)
+    {
+        var token = CreatePublicAccessToken(out var hash, out var protectedToken);
+        order.PublicAccessTokenHash = hash;
+        order.ProtectedPublicAccessToken = protectedToken;
         return token;
     }
 
     public string? RecoverCheckoutAccess(DigitalCheckout checkout)
+        => RecoverPublicAccess(checkout.ProtectedPublicAccessToken);
+
+    public string? RecoverOrderAccess(DigitalOrder order) =>
+        RecoverPublicAccess(order.ProtectedPublicAccessToken);
+
+    public string? RecoverOrderAccess(LicenseOrder order) =>
+        RecoverPublicAccess(order.ProtectedPublicAccessToken);
+
+    public bool CanAccess(DigitalCheckout checkout, string? token, string? sessionEmail = null)
+        => CanAccess(checkout.BuyerEmail, checkout.PublicAccessTokenHash, token, sessionEmail);
+
+    public bool CanAccess(DigitalOrder order, string? token, string? sessionEmail = null)
+        => CanAccess(order.BuyerEmail, order.PublicAccessTokenHash, token, sessionEmail);
+
+    public bool CanAccess(LicenseOrder order, string? token, string? sessionEmail = null)
+        => CanAccess(order.BuyerEmail, order.PublicAccessTokenHash, token, sessionEmail);
+
+    public static string SessionCookieName(string storeId) =>
+        $"mpdp-customer-{storeId[..Math.Min(16, storeId.Length)]}";
+
+    private string CreatePublicAccessToken(out string hash, out string protectedToken)
     {
-        if (string.IsNullOrWhiteSpace(checkout.ProtectedPublicAccessToken)) return null;
-        try { return _checkout.Unprotect(checkout.ProtectedPublicAccessToken); }
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        hash = DownloadTokenService.Hash(token);
+        protectedToken = _checkout.Protect(token);
+        return token;
+    }
+
+    private string? RecoverPublicAccess(string? protectedToken)
+    {
+        if (string.IsNullOrWhiteSpace(protectedToken)) return null;
+        try { return _checkout.Unprotect(protectedToken); }
         catch { return null; }
     }
 
-    public bool CanAccess(DigitalCheckout checkout, string? token, string? sessionEmail = null)
+    private static bool CanAccess(string buyerEmail, string? expectedHash, string? token, string? sessionEmail)
     {
-        if (!string.IsNullOrWhiteSpace(sessionEmail) && NormalizeEmail(sessionEmail) == NormalizeEmail(checkout.BuyerEmail)) return true;
-        return !string.IsNullOrWhiteSpace(token) && !string.IsNullOrWhiteSpace(checkout.PublicAccessTokenHash) &&
-               FixedTimeEquals(checkout.PublicAccessTokenHash, DownloadTokenService.Hash(token));
+        if (!string.IsNullOrWhiteSpace(sessionEmail) && NormalizeEmail(sessionEmail) == NormalizeEmail(buyerEmail)) return true;
+        return !string.IsNullOrWhiteSpace(token) && !string.IsNullOrWhiteSpace(expectedHash) &&
+               FixedTimeEquals(expectedHash, DownloadTokenService.Hash(token));
     }
 
     private static string LoginCodePayload(string challengeId, string email, string code) => $"{challengeId}\n{email}\n{code}";

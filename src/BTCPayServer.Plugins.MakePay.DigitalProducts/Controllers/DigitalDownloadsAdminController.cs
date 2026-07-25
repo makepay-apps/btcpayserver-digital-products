@@ -41,8 +41,8 @@ public sealed class DigitalDownloadsAdminController(
         if (await stores.FindStore(storeId) is null) return NotFound();
         var activeSection = string.Equals(section, "licenses", StringComparison.OrdinalIgnoreCase) ? "licenses" : "products";
         var products = await repository.GetProducts(storeId);
-        var orderPageModel = DigitalOrderAdminQuery.Apply(
-            await repository.GetOrders(storeId),
+        var orderPageModel = await repository.GetOrderPage(
+            storeId,
             products,
             orderSearch,
             orderProductId,
@@ -58,8 +58,8 @@ public sealed class DigitalDownloadsAdminController(
             OrderPage = orderPageModel,
             LicenseSettings = await licenses.GetSettings(storeId),
             LicenseProducts = await licenses.GetProducts(storeId),
-            Licenses = (await licenses.GetLicenses(storeId)).Take(200).ToList(),
-            LicenseOrders = (await licenses.GetOrders(storeId)).Take(100).ToList(),
+            Licenses = await licenses.GetLicenses(storeId, 200),
+            LicenseOrders = await licenses.GetOrders(storeId, 100),
             ActiveSection = activeSection
         });
     }
@@ -172,7 +172,7 @@ public sealed class DigitalDownloadsAdminController(
     [HttpPost("products/{productId}/delete")]
     public async Task<IActionResult> DeleteProduct(string storeId, string productId)
     {
-        var legacyOrders = (await repository.GetOrders(storeId)).Any(order => order.ProductId == productId && order.ProductSnapshot is null);
+        var legacyOrders = await repository.HasLegacyOrdersForProduct(storeId, productId);
         if (legacyOrders)
         {
             TempData.SetStatusMessageModel(new StatusMessageModel { Severity = StatusMessageModel.StatusSeverity.Error, Message = "This product has earlier purchases without a content snapshot. Unpublish it instead so those customers keep access." });
@@ -469,6 +469,10 @@ public sealed class DigitalDownloadsAdminController(
             ? await repository.GetCheckout(storeId, checkoutId)
             : await repository.GetCheckout(storeId, orderId);
         if (digitalOrder is null && licenseOrder is null && checkout is null) return NotFound();
+        var digitalOrderIds = checkout?.DigitalOrderIds ?? (digitalOrder is null ? [] : [digitalOrder.Id]);
+        var licenseOrderIds = checkout?.LicenseOrderIds ?? (licenseOrder is null ? [] : [licenseOrder.Id]);
+        var licenseIds = checkout?.LicenseIds ??
+                         (string.IsNullOrWhiteSpace(licenseOrder?.LicenseId) ? [] : [licenseOrder.LicenseId]);
 
         var model = DigitalOrderDetailBuilder.Build(
             storeId,
@@ -476,11 +480,11 @@ public sealed class DigitalDownloadsAdminController(
             digitalOrder,
             licenseOrder,
             checkout,
-            await repository.GetOrders(storeId),
+            await repository.GetOrdersByIds(storeId, digitalOrderIds),
             await repository.GetProducts(storeId),
-            await licenses.GetOrders(storeId),
+            await licenses.GetOrdersByIds(storeId, licenseOrderIds),
             await licenses.GetProducts(storeId),
-            await licenses.GetLicenses(storeId),
+            await licenses.GetLicensesByIds(storeId, licenseIds),
             section,
             orderSearch,
             orderProductId,

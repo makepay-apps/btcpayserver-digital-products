@@ -33,6 +33,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
     ProductFileService files,
     DownloadTokenService tokens,
     IRateLimitService rateLimits,
+    LoginCodeRateLimitService loginCodeRateLimits,
     DigitalCartService carts,
     DigitalCheckoutService checkoutService,
     CustomerAccessService access,
@@ -259,8 +260,10 @@ public abstract class DigitalDownloadsPublicControllerBase(
         var target = LocalReturn(returnUrl, PublicAction(storeId, nameof(Account)));
         if (!settings.CustomerAccountsEnabled || !new EmailAddressAttribute().IsValid(email))
             return LoginError(storeId, settings, target, email, "Enter a valid email address.");
-        var zone = $"makepay-dp-login-{storeId}-{CustomerAccessService.NormalizeEmail(email)}-{HttpContext.Connection.RemoteIpAddress}";
-        if (!await rateLimits.Throttle(ZoneLimits.PublicInvoices, zone, cancellationToken)) return StatusCode(StatusCodes.Status429TooManyRequests);
+        var normalizedEmail = CustomerAccessService.NormalizeEmail(email);
+        var remoteAddress = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        if (!await loginCodeRateLimits.Allow(storeId, normalizedEmail, remoteAddress, cancellationToken))
+            return StatusCode(StatusCodes.Status429TooManyRequests);
         var created = access.CreateChallenge(email, settings.LoginCodeMinutes);
         await repository.SaveLoginChallenge(storeId, created.Challenge);
         try
@@ -405,9 +408,10 @@ public abstract class DigitalDownloadsPublicControllerBase(
     {
         var email = CustomerEmail(storeId);
         if (email is null) return Redirect(PublicAction(storeId, nameof(Login), new { returnUrl = PublicAction(storeId, nameof(Account)) }));
-        var checkouts = (await repository.GetCheckouts(storeId)).Where(checkout => CustomerAccessService.NormalizeEmail(checkout.BuyerEmail) == email).ToList();
-        var downloadOrders = (await repository.GetOrders(storeId)).Where(order => CustomerAccessService.NormalizeEmail(order.BuyerEmail) == email && order.Status == DigitalOrderStatus.Paid).ToList();
-        var managedLicenses = (await licenses.GetLicenses(storeId)).Where(license => CustomerAccessService.NormalizeEmail(license.CustomerEmail) == email).ToList();
+        var checkouts = await repository.GetCheckoutsByBuyer(storeId, email);
+        var downloadOrders = (await repository.GetOrdersByBuyer(storeId, email))
+            .Where(order => order.Status == DigitalOrderStatus.Paid).ToList();
+        var managedLicenses = await licenses.GetLicensesByBuyer(storeId, email);
         return View("~/Views/DigitalDownloads/Public/Account.cshtml", new CustomerLibraryViewModel
         {
             StoreId = storeId,
@@ -433,10 +437,11 @@ public abstract class DigitalDownloadsPublicControllerBase(
         if (!new EmailAddressAttribute().IsValid(email)) return BadRequest("A valid delivery email is required.");
         var settings = await repository.GetSettings(storeId);
         var order = new DigitalOrder { StoreId = storeId, ProductId = product.Id, BuyerEmail = email.Trim(), PublicBaseUrl = await PublicBaseUrl(storeId), Status = DigitalOrderStatus.Pending, ProductSnapshot = DigitalProductSnapshot.From(product) };
+        var accessToken = access.CreateOrderAccess(order);
         await repository.SaveOrder(storeId, order);
         try
         {
-            var successUrl = await PublicAbsolute(storeId, nameof(Order), new { orderId = order.Id });
+            var successUrl = await PublicAbsolute(storeId, nameof(Order), new { orderId = order.Id, accessToken });
             var invoice = await invoices.CreateInvoiceCoreRaw(new CreateInvoiceRequest
             {
                 Amount = product.Price,
@@ -452,10 +457,10 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("order/{orderId}")]
-    public async Task<IActionResult> Order(string storeId, string orderId)
+    public async Task<IActionResult> Order(string storeId, string orderId, string? accessToken)
     {
         var order = await repository.GetOrder(storeId, orderId);
-        if (order is null) return NotFound();
+        if (order is null || !access.CanAccess(order, accessToken, CustomerEmail(storeId))) return NotFound();
         var product = await PurchasedProduct(storeId, order);
         if (product is null) return NotFound();
         var settings = await repository.GetSettings(storeId);
@@ -493,7 +498,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
         Response.Cookies.Append(CartCookie(storeId), carts.Protect(storeId, cart), CookieOptions(720));
 
     private static string CartCookie(string storeId) => $"mpdp-cart-{storeId[..Math.Min(16, storeId.Length)]}";
-    private static string SessionCookie(string storeId) => $"mpdp-customer-{storeId[..Math.Min(16, storeId.Length)]}";
+    private static string SessionCookie(string storeId) => CustomerAccessService.SessionCookieName(storeId);
     private CookieOptions CookieOptions(int hours) => new() { HttpOnly = true, IsEssential = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Lax, MaxAge = TimeSpan.FromHours(hours), Path = "/" };
     private string LocalReturn(string? value, string fallback) => !string.IsNullOrWhiteSpace(value) && Url.IsLocalUrl(value) ? value : fallback;
 
@@ -671,6 +676,7 @@ public sealed class DigitalDownloadsPublicController(
     ProductFileService files,
     DownloadTokenService tokens,
     IRateLimitService rateLimits,
+    LoginCodeRateLimitService loginCodeRateLimits,
     DigitalCartService carts,
     DigitalCheckoutService checkoutService,
     CustomerAccessService access,
@@ -678,7 +684,7 @@ public sealed class DigitalDownloadsPublicController(
     DigitalPublicUrlService publicUrls,
     DigitalProductsAppService digitalApps,
     EmailSenderFactory emailFactory)
-    : DigitalDownloadsPublicControllerBase(stores, repository, licenses, invoices, files, tokens, rateLimits,
+    : DigitalDownloadsPublicControllerBase(stores, repository, licenses, invoices, files, tokens, rateLimits, loginCodeRateLimits,
         carts, checkoutService, access, licenseSecurity, publicUrls, emailFactory)
 {
     protected override bool CleanUrls => false;
@@ -718,6 +724,7 @@ public sealed class CleanDigitalDownloadsPublicController(
     ProductFileService files,
     DownloadTokenService tokens,
     IRateLimitService rateLimits,
+    LoginCodeRateLimitService loginCodeRateLimits,
     DigitalCartService carts,
     DigitalCheckoutService checkoutService,
     CustomerAccessService access,
@@ -725,7 +732,7 @@ public sealed class CleanDigitalDownloadsPublicController(
     DigitalPublicUrlService publicUrls,
     DigitalProductsAppService digitalApps,
     EmailSenderFactory emailFactory)
-    : DigitalDownloadsPublicControllerBase(stores, repository, licenses, invoices, files, tokens, rateLimits,
+    : DigitalDownloadsPublicControllerBase(stores, repository, licenses, invoices, files, tokens, rateLimits, loginCodeRateLimits,
         carts, checkoutService, access, licenseSecurity, publicUrls, emailFactory)
 {
     protected override bool CleanUrls => true;

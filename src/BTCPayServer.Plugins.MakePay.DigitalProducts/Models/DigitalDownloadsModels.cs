@@ -313,6 +313,8 @@ public sealed class DigitalOrder
     public int MaxDownloads { get; set; }
     public string? TokenHash { get; set; }
     public string? ProtectedToken { get; set; }
+    public string? PublicAccessTokenHash { get; set; }
+    public string? ProtectedPublicAccessToken { get; set; }
     public string? FirstIpHash { get; set; }
     public DateTimeOffset? LastDownloadAt { get; set; }
     public DateTimeOffset? LastStreamAt { get; set; }

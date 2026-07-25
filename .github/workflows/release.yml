@@ -11,6 +11,21 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: makepay_tests
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d makepay_tests"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MAKEPAY_TEST_POSTGRES: Host=localhost;Port=5432;Database=makepay_tests;Username=postgres;Password=postgres
     steps:
       - uses: actions/checkout@v4
         with:

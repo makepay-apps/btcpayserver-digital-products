@@ -98,6 +98,8 @@ public sealed class LicenseOrder
     public string? InvoiceId { get; set; }
     public string? LicenseId { get; set; }
     public string BuyerEmail { get; set; } = "";
+    public string? PublicAccessTokenHash { get; set; }
+    public string? ProtectedPublicAccessToken { get; set; }
     public LicenseOrderStatus Status { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

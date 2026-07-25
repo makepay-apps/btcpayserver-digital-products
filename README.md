@@ -2,6 +2,8 @@
 
 A self-hosted BTCPay Server plugin for selling digital media and generated software licenses from one branded storefront. Customers can combine products in one cart, sign in with a one-time email code, pay through BTCPay's JavaScript checkout modal, and return to a private purchase library.
 
+Version 1.7.0 hardens public delivery and prepares the plugin for high-volume stores. Legacy order pages now require an opaque access token or the authenticated buyer session, remote-file connections pin the DNS answer validated at socket-connect time, login-code email has independent global IP, store, and recipient limits, orders and licenses use an indexed and paginated plugin database with automatic migration from prior store-setting collections, and license activation uses optimistic concurrency so simultaneous requests cannot exceed the configured limit.
+
 Version 1.6.4 introduces a dedicated MakePay Digital Products identity across the BTCPay sidebar, marketplace listing, and documentation-site favicon family. The compact document-and-download mark is vector-native, inherits BTCPay navigation states, and remains legible from 16-pixel browser icons through 512-pixel listing artwork.
 
 Version 1.6.3 adds a dedicated, responsive admin order workspace for complete checkout, customer, invoice, line-item, protected-delivery, usage, and license-fulfillment history. It keeps deleted-product snapshots useful, returns revocation actions to the detail page, and deliberately excludes delivery tokens, license keys, security hashes, IP hashes, and storage locations from the Razor model.
@@ -25,7 +27,7 @@ Version 1.4 adds consent-aware Google Tag Manager and direct Google Analytics 4 
 - **Photos & art** — public preview galleries with derived, downscaled, optionally watermarked preview assets while originals remain behind purchase access.
 - **Software license** — generated serials, activation limits, signed verification APIs, and lifecycle management.
 
-Existing per-store settings, products, orders, issued licenses, and API credentials retain their storage keys and migrate in place. Older products and fulfillment snapshots that do not contain a media type continue as file downloads.
+Existing per-store settings, products, orders, issued licenses, and API credentials migrate in place. Version 1.7.0 moves dynamic order, checkout, and license records from store-setting JSON collections into indexed database rows on first access, then clears the migrated legacy collections. Older products and fulfillment snapshots that do not contain a media type continue as file downloads.
 
 ## Storefront and administration
 
@@ -92,7 +94,7 @@ GTM containers are merchant-controlled JavaScript and can still read the current
 - Files stream through BTCPay Server; origin paths, credentials, and private object URLs are not exposed to the customer.
 - Single-range HTTP delivery supports seekable audio/video playback without consuming an additional download for every range request.
 - Cryptographically random delivery tokens, SHA-256 token hashes, encrypted recoverable tokens, expiration, download limits, revocation, and optional first-IP locking.
-- Remote-origin SSRF protection with public-address validation, DNS checks, disabled redirects, and validated custom authentication headers.
+- Remote-origin SSRF protection with socket-time public-address validation, DNS-answer pinning, disabled redirects, and validated custom authentication headers.
 - Consolidated purchase delivery and passwordless login through the BTCPay store SMTP configuration with editable HTML templates.
 
 Public previews are intentionally public. A photo watermark discourages casual reuse but is not a substitute for keeping the original private. Likewise, tokenized audio/video streaming controls access and supports expiry and revocation, but browser playback is not DRM and cannot prevent a determined customer from recording content they can play.
@@ -127,8 +129,8 @@ Install the published plugin folder in the BTCPay Server plugin directory, resta
 
 1. Back up the BTCPay data directory.
 2. If present, remove the standalone `BTCPayServer.Plugins.MakePay.LicenseManager` plugin folder.
-3. Install `BTCPayServer.Plugins.MakePay.DigitalProducts` version 1.4.1 or newer.
-4. Restart BTCPay Server. Existing products default to **File download**, existing License Manager storage remains readable, and the new empty media categories stay hidden until products are added.
+3. Install `BTCPayServer.Plugins.MakePay.DigitalProducts` version 1.7.0 or newer.
+4. Restart BTCPay Server. The plugin creates its database schema automatically. Existing dynamic records migrate on first use, existing products default to **File download**, and empty media categories stay hidden until products are added.
 
 Use private S3 buckets and dedicated read-only credentials. The optional IP lock is useful against casual link sharing but can inconvenience mobile users whose network address changes. Download and license delivery defaults to settled/confirmed invoices; enabling delivery at Processing accepts additional payment risk.
 
