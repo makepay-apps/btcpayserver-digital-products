@@ -34,31 +34,39 @@ public sealed class LicenseApiController(LicenseRepository repository, LicenseSe
             if (!security.Verify(secret, LicenseSecurityService.CanonicalRequest(timestamp, nonce, actionName, key, request.InstanceId), supplied)) return UnauthorizedResponse(settings, "bad_signature", "Request signature is invalid.");
         }
         var keyHash = LicenseSecurityService.HashLicenseKey(key);
-        var license = await repository.FindByKeyHash(storeId, keyHash);
-        if (license is null) return Signed(settings, timestamp, new LicenseApiResponse(false, "not_found", null, null, 0, 0, "License not found."), StatusCodes.Status404NotFound);
+        var found = await repository.FindByKeyHash(storeId, keyHash);
+        if (found is null) return Signed(settings, timestamp, new LicenseApiResponse(false, "not_found", null, null, 0, 0, "License not found."), StatusCodes.Status404NotFound);
         var now = DateTimeOffset.UtcNow;
-        if (license.ExpiresAt <= now && license.Status == ManagedLicenseStatus.Active) { license.Status = ManagedLicenseStatus.Expired; await repository.SaveLicense(storeId, license); }
         var instanceHash = LicenseSecurityService.HashInstance(request.InstanceId);
         var success = false; string? message = null;
-        if (license.Status == ManagedLicenseStatus.Active)
+        var normalizedAction = actionName.ToLowerInvariant();
+        var license = await repository.UpdateLicense(storeId, found.Id, current =>
         {
-            var activation = license.Activations.FirstOrDefault(a => a.InstanceHash == instanceHash);
-            switch (actionName.ToLowerInvariant())
+            success = false;
+            message = null;
+            if (current.ExpiresAt <= now && current.Status == ManagedLicenseStatus.Active)
+                current.Status = ManagedLicenseStatus.Expired;
+            if (current.Status == ManagedLicenseStatus.Active)
             {
-                case "verify": success = true; break;
-                case "activate" when activation is not null: activation.LastSeenAt = now; activation.Label = request.InstanceLabel; success = true; break;
-                case "activate" when license.Activations.Count < license.MaxActivations: license.Activations.Add(new() { InstanceHash = instanceHash, Label = request.InstanceLabel, ActivatedAt = now, LastSeenAt = now }); success = true; break;
-                case "activate": message = "Activation limit reached."; break;
-                case "deactivate" when activation is not null: license.Activations.Remove(activation); success = true; break;
-                case "deactivate": success = true; break;
-                case "heartbeat" when activation is not null: activation.LastSeenAt = now; success = true; break;
-                case "heartbeat": message = "Instance is not activated."; break;
+                var activation = current.Activations.FirstOrDefault(value => value.InstanceHash == instanceHash);
+                switch (normalizedAction)
+                {
+                    case "verify": success = true; break;
+                    case "activate" when activation is not null: activation.LastSeenAt = now; activation.Label = request.InstanceLabel; success = true; break;
+                    case "activate" when current.Activations.Count < current.MaxActivations: current.Activations.Add(new() { InstanceHash = instanceHash, Label = request.InstanceLabel, ActivatedAt = now, LastSeenAt = now }); success = true; break;
+                    case "activate": message = "Activation limit reached."; break;
+                    case "deactivate" when activation is not null: current.Activations.Remove(activation); success = true; break;
+                    case "deactivate": success = true; break;
+                    case "heartbeat" when activation is not null: activation.LastSeenAt = now; success = true; break;
+                    case "heartbeat": message = "Instance is not activated."; break;
+                }
             }
-        }
-        else message = "License is " + license.Status.ToString().ToLowerInvariant() + ".";
-        license.Audit.Add(new() { Action = actionName.ToLowerInvariant(), Success = success, InstanceHashPrefix = instanceHash[..12], IpHashPrefix = LicenseSecurityService.HashInstance(ip)[..12], Detail = message });
-        if (license.Audit.Count > 200) license.Audit.RemoveRange(0, license.Audit.Count - 200);
-        await repository.SaveLicense(storeId, license);
+            else message = "License is " + current.Status.ToString().ToLowerInvariant() + ".";
+            current.Audit.Add(new() { Action = normalizedAction, Success = success, InstanceHashPrefix = instanceHash[..12], IpHashPrefix = LicenseSecurityService.HashInstance(ip)[..12], Detail = message });
+            if (current.Audit.Count > 200) current.Audit.RemoveRange(0, current.Audit.Count - 200);
+            return true;
+        });
+        if (license is null) return Signed(settings, timestamp, new LicenseApiResponse(false, "not_found", null, null, 0, 0, "License not found."), StatusCodes.Status404NotFound);
         return Signed(settings, timestamp, new LicenseApiResponse(success, license.Status.ToString().ToLowerInvariant(), license.ProductId, license.ExpiresAt, license.Activations.Count, license.MaxActivations, message), success ? StatusCodes.Status200OK : StatusCodes.Status409Conflict);
     }
 

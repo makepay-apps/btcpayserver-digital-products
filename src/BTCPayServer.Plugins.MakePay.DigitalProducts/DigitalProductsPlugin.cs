@@ -1,9 +1,11 @@
 #nullable enable
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Plugins.MakePay.DigitalProducts.Data;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Services;
 using BTCPayServer.Plugins.MakePay.LicenseManager.Services;
 using BTCPayServer.Services.Apps;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
@@ -11,7 +13,7 @@ namespace BTCPayServer.Plugins.MakePay.DigitalProducts;
 
 public sealed class DigitalProductsPlugin : BaseBTCPayServerPlugin
 {
-    public const string PluginVersion = "1.6.4";
+    public const string PluginVersion = "1.7.0";
     public const string SettingsKey = "MakePay.DigitalDownloads.Settings";
     public const string CatalogKey = "MakePay.DigitalDownloads.Catalog";
     public const string OrdersKey = "MakePay.DigitalDownloads.Orders";
@@ -29,16 +31,23 @@ public sealed class DigitalProductsPlugin : BaseBTCPayServerPlugin
 
     public override void Execute(IServiceCollection services)
     {
+        services.AddSingleton<DigitalProductsDbContextFactory>();
+        services.AddSingleton<IDbContextFactory<DigitalProductsDbContext>>(provider =>
+            provider.GetRequiredService<DigitalProductsDbContextFactory>());
+        services.AddMigration<DigitalProductsDbContext, CreateDigitalRecordsMigration>();
+        services.AddSingleton<DigitalRecordStore>();
+        services.AddSingleton<DynamicRecordMigrationService>();
         services.AddSingleton<DigitalDownloadsRepository>();
         services.AddSingleton<DigitalProductsAppService>();
         services.AddSingleton<AppBaseType, DigitalProductsAppType>();
         services.AddSingleton<DigitalPublicUrlService>();
         services.AddSingleton<DownloadTokenService>();
         services.AddSingleton<CustomerAccessService>();
+        services.AddSingleton<LoginCodeRateLimitService>();
         services.AddSingleton<DigitalCartService>();
         services.AddSingleton<DigitalCheckoutService>();
         services.AddHttpClient<ProductFileService>()
-            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+            .ConfigurePrimaryHttpMessageHandler(() => ProductFileService.CreateSafeHttpHandler());
         services.AddSingleton<DigitalDeliveryService>();
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<DigitalDeliveryService>());
         services.AddSingleton<LicenseRepository>();

@@ -2,6 +2,7 @@
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using BTCPayServer.Configuration;
@@ -245,7 +246,7 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
     {
         if (!Uri.TryCreate(storageLocation, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             throw new InvalidOperationException("A valid HTTPS or HTTP source URL is required.");
-        await ValidatePublicOrigin(uri, cancellationToken);
+        ValidateRemoteUri(uri);
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
         var authValue = secrets.UnprotectSecret(settings.ProtectedRemoteAuthorizationValue);
@@ -281,7 +282,7 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
         var secret = secrets.UnprotectSecret(settings.ProtectedS3SecretKey);
         if (string.IsNullOrWhiteSpace(secret)) throw new InvalidOperationException("S3 secret key is unavailable.");
         var endpoint = new Uri(settings.S3Endpoint.TrimEnd('/') + "/");
-        await ValidatePublicOrigin(endpoint, cancellationToken);
+        ValidateRemoteUri(endpoint);
         var key = (storageLocation ?? "").TrimStart('/');
         var path = $"/{Uri.EscapeDataString(settings.S3Bucket)}/{string.Join('/', key.Split('/').Select(Uri.EscapeDataString))}";
         var uri = new Uri(endpoint, path.TrimStart('/'));
@@ -380,16 +381,109 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
         if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
         if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.None) || address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.IPv6None)) return false;
         if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
-            return !address.IsIPv6LinkLocal && !address.IsIPv6SiteLocal && !address.IsIPv6Multicast && (address.GetAddressBytes()[0] & 0xFE) != 0xFC;
+        {
+            var v6 = address.GetAddressBytes();
+            if (address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast || (v6[0] & 0xFE) == 0xFC)
+                return false;
+            // Documentation-only and discard-only IPv6 ranges are not routable
+            // public origins and must never be treated as an SSRF-safe destination.
+            if (v6[0] == 0x01 && v6[1] == 0x00 && v6.Skip(2).Take(6).All(value => value == 0))
+                return false; // 100::/64
+            if (v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x0D && v6[3] == 0xB8)
+                return false; // 2001:db8::/32
+            return true;
+        }
         var b = address.GetAddressBytes();
-        return !(b[0] is 0 or 10 or 127 || b[0] == 169 && b[1] == 254 || b[0] == 172 && b[1] is >= 16 and <= 31 || b[0] == 192 && b[1] == 168 || b[0] == 100 && b[1] is >= 64 and <= 127 || b[0] == 198 && b[1] is 18 or 19 || b[0] >= 224);
+        return !(b[0] is 0 or 10 or 127 ||
+                 b[0] == 100 && b[1] is >= 64 and <= 127 ||
+                 b[0] == 169 && b[1] == 254 ||
+                 b[0] == 172 && b[1] is >= 16 and <= 31 ||
+                 b[0] == 192 && b[1] == 0 && b[2] == 0 ||
+                 b[0] == 192 && b[1] == 0 && b[2] == 2 ||
+                 b[0] == 192 && b[1] == 168 ||
+                 b[0] == 198 && b[1] is 18 or 19 ||
+                 b[0] == 198 && b[1] == 51 && b[2] == 100 ||
+                 b[0] == 203 && b[1] == 0 && b[2] == 113 ||
+                 b[0] >= 224);
     }
     public static bool IsSafeHeaderName(string value) => value.Length is > 0 and <= 80 && value.All(ch => char.IsAsciiLetterOrDigit(ch) || "!#$%&'*+-.^_`|~".Contains(ch)) && !new[] { "Host", "Content-Length", "Connection", "Transfer-Encoding", "Cookie", "Set-Cookie" }.Contains(value, StringComparer.OrdinalIgnoreCase);
-    private static async Task ValidatePublicOrigin(Uri uri, CancellationToken cancellationToken)
+    public static SocketsHttpHandler CreateSafeHttpHandler(PublicNetworkConnector? connector = null)
     {
-        if (uri.Scheme is not ("http" or "https") || uri.IsLoopback) throw new InvalidOperationException("Private or non-HTTP origins are not allowed.");
-        var addresses = await Dns.GetHostAddressesAsync(uri.DnsSafeHost, cancellationToken);
-        if (addresses.Length == 0 || addresses.Any(address => !IsPublicAddress(address))) throw new InvalidOperationException("The configured origin resolves to a private or reserved network address.");
+        connector ??= new PublicNetworkConnector();
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            ConnectCallback = connector.ConnectAsync
+        };
+    }
+
+    private static void ValidateRemoteUri(Uri uri)
+    {
+        if (uri.Scheme is not ("http" or "https") || uri.IsLoopback)
+            throw new InvalidOperationException("Private or non-HTTP origins are not allowed.");
+    }
+}
+
+/// <summary>
+/// Resolves and validates a remote host inside the HTTP transport's connection
+/// callback, then connects directly to the validated address. The HTTP stack
+/// retains the original host for Host and TLS/SNI validation, while DNS cannot
+/// be resolved a second time to a different address.
+/// </summary>
+public sealed class PublicNetworkConnector(
+    Func<string, CancellationToken, Task<IPAddress[]>>? resolver = null,
+    Func<IPAddress, int, CancellationToken, ValueTask<Stream>>? connector = null)
+{
+    private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolver =
+        resolver ?? ((host, cancellationToken) => Dns.GetHostAddressesAsync(host, cancellationToken));
+    private readonly Func<IPAddress, int, CancellationToken, ValueTask<Stream>> _connector =
+        connector ?? ConnectSocketAsync;
+
+    public async ValueTask<Stream> ConnectAsync(
+        SocketsHttpConnectionContext context,
+        CancellationToken cancellationToken) =>
+        await ConnectAsync(context.DnsEndPoint, cancellationToken);
+
+    public async ValueTask<Stream> ConnectAsync(
+        DnsEndPoint endpoint,
+        CancellationToken cancellationToken)
+    {
+        var addresses = await _resolver(endpoint.Host, cancellationToken);
+        if (addresses.Length == 0 || addresses.Any(address => !ProductFileService.IsPublicAddress(address)))
+            throw new HttpRequestException("The configured origin resolves to a private or reserved network address.");
+
+        Exception? lastError = null;
+        foreach (var address in addresses)
+        {
+            try
+            {
+                return await _connector(address, endpoint.Port, cancellationToken);
+            }
+            catch (Exception ex) when (ex is SocketException or IOException)
+            {
+                lastError = ex;
+            }
+        }
+
+        throw new HttpRequestException("Could not connect to the configured public origin.", lastError);
+    }
+
+    private static async ValueTask<Stream> ConnectSocketAsync(
+        IPAddress address,
+        int port,
+        CancellationToken cancellationToken)
+    {
+        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(address, port), cancellationToken);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 }
 
