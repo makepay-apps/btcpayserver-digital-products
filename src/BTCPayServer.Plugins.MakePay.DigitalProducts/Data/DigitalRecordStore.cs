@@ -172,13 +172,16 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         var totalCount = await all.CountAsync(cancellationToken);
         var paidCount = await all.CountAsync(value => value.Status == "Paid", cancellationToken);
         var numericTotal = await all.SumAsync(value => value.NumericValue, cancellationToken);
-        var products = await all
+        var productRows = await all
             .Where(value => value.ProductId != null)
-            .GroupBy(value => new { value.ProductId, value.DisplayName })
-            .Select(group => new DigitalRecordProductOption(group.Key.ProductId!, group.Key.DisplayName ?? group.Key.ProductId!))
-            .OrderBy(value => value.Name)
+            .Select(value => new { value.ProductId, value.DisplayName })
+            .Distinct()
+            .OrderBy(value => value.DisplayName ?? value.ProductId)
             .Take(1000)
             .ToListAsync(cancellationToken);
+        var products = productRows
+            .Select(value => new DigitalRecordProductOption(value.ProductId!, value.DisplayName ?? value.ProductId!))
+            .ToList();
 
         var filtered = all;
         if (search is not null)
