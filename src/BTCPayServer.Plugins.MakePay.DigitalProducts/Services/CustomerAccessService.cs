@@ -10,6 +10,10 @@ namespace BTCPayServer.Plugins.MakePay.DigitalProducts.Services;
 
 public sealed class CustomerAccessService(IDataProtectionProvider protection)
 {
+    public const int MaxEmailLength = 320;
+    public const int LoginCodeLength = 6;
+    public const int MaxLoginAttempts = 6;
+
     private readonly IDataProtector _session = protection.CreateProtector("MakePay.DigitalProducts.CustomerSession.v1");
     private readonly IDataProtector _checkout = protection.CreateProtector("MakePay.DigitalProducts.CheckoutAccess.v1");
     private readonly IDataProtector _loginCode = protection.CreateProtector("MakePay.DigitalProducts.LoginCode.v1");
@@ -23,14 +27,14 @@ public sealed class CustomerAccessService(IDataProtectionProvider protection)
             NormalizedEmail = NormalizeEmail(email),
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(minutes)
         };
-        var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
+        var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString($"D{LoginCodeLength}");
         challenge.ProtectedCode = _loginCode.Protect(LoginCodePayload(challenge.Id, challenge.NormalizedEmail, code));
         return (challenge, code);
     }
 
     public bool Verify(CustomerLoginChallenge challenge, string code)
     {
-        if (challenge.ConsumedAt is not null || challenge.ExpiresAt <= DateTimeOffset.UtcNow || challenge.Attempts >= 6 || string.IsNullOrWhiteSpace(challenge.ProtectedCode)) return false;
+        if (!CanVerify(challenge, DateTimeOffset.UtcNow)) return false;
         try
         {
             var actual = _loginCode.Unprotect(challenge.ProtectedCode);
@@ -38,6 +42,12 @@ public sealed class CustomerAccessService(IDataProtectionProvider protection)
         }
         catch { return false; }
     }
+
+    public static bool CanVerify(CustomerLoginChallenge challenge, DateTimeOffset now) =>
+        challenge.ConsumedAt is null &&
+        challenge.ExpiresAt > now &&
+        challenge.Attempts < MaxLoginAttempts &&
+        !string.IsNullOrWhiteSpace(challenge.ProtectedCode);
 
     public string CreateSession(string storeId, string email, int hours) =>
         _session.Protect(JsonSerializer.Serialize(new CustomerSession(storeId, NormalizeEmail(email), DateTimeOffset.UtcNow.AddHours(hours))));

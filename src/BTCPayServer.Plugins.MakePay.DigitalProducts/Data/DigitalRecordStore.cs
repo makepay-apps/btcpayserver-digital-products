@@ -243,6 +243,40 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         throw new DbUpdateConcurrencyException("The digital record changed repeatedly while it was being saved.");
     }
 
+    internal async Task<bool> InsertIfAbsent<T>(
+        string storeId,
+        DigitalRecordKind kind,
+        string id,
+        T value,
+        DigitalRecordMetadata metadata,
+        CancellationToken cancellationToken = default)
+    {
+        var record = new DigitalRecordData
+        {
+            StoreId = storeId,
+            Kind = kind,
+            Id = id,
+            Version = 1
+        };
+        Apply(record, value, metadata);
+
+        await using var db = await contexts.CreateDbContextAsync(cancellationToken);
+        var inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+            $$"""
+              INSERT INTO "BTCPayServer.Plugins.MakePay.DigitalProducts"."Records" (
+                  "StoreId", "Kind", "Id", "CreatedAt", "BuyerEmail",
+                  "InvoiceId", "LookupKey", "ProductId", "Status",
+                  "DisplayName", "NumericValue", "SearchText", "Payload", "Version")
+              VALUES (
+                  {{record.StoreId}}, {{record.Kind.ToString()}}, {{record.Id}}, {{record.CreatedAt}}, {{record.BuyerEmail}},
+                  {{record.InvoiceId}}, {{record.LookupKey}}, {{record.ProductId}}, {{record.Status}},
+                  {{record.DisplayName}}, {{record.NumericValue}}, {{record.SearchText}}, {{record.Payload}}, {{record.Version}})
+              ON CONFLICT ("StoreId", "Kind", "Id") DO NOTHING;
+              """,
+            cancellationToken);
+        return inserted == 1;
+    }
+
     public async Task<T?> Update<T>(
         string storeId,
         DigitalRecordKind kind,

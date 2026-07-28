@@ -88,4 +88,67 @@ public class DownloadTokenTests
             await connector.ConnectAsync(new DnsEndPoint("mixed.example", 443), CancellationToken.None));
         Assert.False(connected);
     }
+
+    [Fact]
+    public async Task Safe_handler_rejects_a_private_origin_instead_of_routing_through_a_proxy()
+    {
+        var resolvedHosts = new List<string>();
+        var connected = false;
+        var connector = new PublicNetworkConnector(
+            (host, _) =>
+            {
+                resolvedHosts.Add(host);
+                return Task.FromResult(host == "private-origin.example"
+                    ? new[] { IPAddress.Parse("169.254.169.254") }
+                    : new[] { IPAddress.Parse("8.8.8.8") });
+            },
+            (_, _, _) =>
+            {
+                connected = true;
+                return ValueTask.FromException<Stream>(new IOException("The private origin must not be connected."));
+            });
+        using var handler = ProductFileService.CreateSafeHttpHandler(connector);
+        handler.Proxy = new WebProxy("http://proxy.example:3128");
+        using var client = new HttpClient(handler, disposeHandler: false);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.GetAsync("http://private-origin.example/product"));
+
+        Assert.False(handler.UseProxy);
+        Assert.Equal(new[] { "private-origin.example" }, resolvedHosts);
+        Assert.False(connected);
+    }
+
+    [Fact]
+    public async Task Safe_handler_pins_a_public_origin_even_when_a_proxy_is_configured()
+    {
+        var resolvedHosts = new List<string>();
+        IPAddress? connectedAddress = null;
+        int? connectedPort = null;
+        var connector = new PublicNetworkConnector(
+            (host, _) =>
+            {
+                resolvedHosts.Add(host);
+                return Task.FromResult(host == "public-origin.example"
+                    ? new[] { IPAddress.Parse("8.8.8.8") }
+                    : new[] { IPAddress.Parse("9.9.9.9") });
+            },
+            (address, port, _) =>
+            {
+                connectedAddress = address;
+                connectedPort = port;
+                return ValueTask.FromException<Stream>(new IOException("Stop after observing the pinned connection."));
+            });
+        using var handler = ProductFileService.CreateSafeHttpHandler(connector);
+        handler.Proxy = new WebProxy("http://proxy.example:3128");
+        using var client = new HttpClient(handler, disposeHandler: false);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.GetAsync("http://public-origin.example/product"));
+
+        Assert.False(handler.UseProxy);
+        Assert.Equal(new[] { "public-origin.example" }, resolvedHosts);
+        Assert.Equal(IPAddress.Parse("8.8.8.8"), connectedAddress);
+        Assert.Equal(80, connectedPort);
+    }
 }

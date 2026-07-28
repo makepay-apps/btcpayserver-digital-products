@@ -1,5 +1,6 @@
 #nullable enable
 using System.Collections.Concurrent;
+using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Data;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Models;
 using BTCPayServer.Services.Stores;
@@ -7,7 +8,7 @@ using BTCPayServer.Services.Stores;
 namespace BTCPayServer.Plugins.MakePay.DigitalProducts.Services;
 
 public sealed class DigitalDownloadsRepository(
-    StoreRepository stores,
+    IStoreRepository stores,
     DigitalRecordStore records,
     DynamicRecordMigrationService migrations)
 {
@@ -207,20 +208,37 @@ public sealed class DigitalDownloadsRepository(
                 value.Challenges.Remove(excess);
         });
 
-    public async Task<CustomerLoginChallenge?> GetLatestLoginChallenge(string storeId, string normalizedEmail) =>
-        (await stores.GetSettingAsync<CustomerLoginChallengeCollection>(storeId, DigitalProductsPlugin.LoginChallengesKey) ?? new()).Challenges.Values
-        .Where(challenge => challenge.NormalizedEmail == normalizedEmail && challenge.ConsumedAt is null)
-        .OrderByDescending(challenge => challenge.CreatedAt).FirstOrDefault();
-
-    public async Task<CustomerLoginChallenge?> UpdateLoginChallenge(string storeId, string challengeId, Func<CustomerLoginChallenge, bool> mutation)
+    public async Task<CustomerLoginChallenge?> UpdateLatestLoginChallenge(
+        string storeId,
+        string normalizedEmail,
+        Func<CustomerLoginChallenge, bool> mutation)
     {
-        CustomerLoginChallenge? result = null;
-        await Mutate(storeId, DigitalProductsPlugin.LoginChallengesKey, (CustomerLoginChallengeCollection value) =>
+        var gate = _locks.GetOrAdd(
+            storeId + ":" + DigitalProductsPlugin.LoginChallengesKey,
+            _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync();
+        try
         {
-            if (!value.Challenges.TryGetValue(challengeId, out var challenge) || !mutation(challenge)) return;
-            result = challenge;
-        });
-        return result;
+            var value = await stores.GetSettingAsync<CustomerLoginChallengeCollection>(
+                            storeId,
+                            DigitalProductsPlugin.LoginChallengesKey) ??
+                        new CustomerLoginChallengeCollection();
+            var now = DateTimeOffset.UtcNow;
+            var challenge = value.Challenges.Values
+                .Where(item => item.NormalizedEmail == normalizedEmail)
+                .OrderByDescending(item => item.CreatedAt)
+                .FirstOrDefault();
+            if (challenge is null ||
+                !CustomerAccessService.CanVerify(challenge, now) ||
+                !mutation(challenge))
+                return null;
+            await stores.UpdateSetting(storeId, DigitalProductsPlugin.LoginChallengesKey, value);
+            return challenge;
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private async Task EnsureOrders(string storeId) =>

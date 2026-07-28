@@ -8,6 +8,7 @@ using BTCPayServer.Client.Models;
 using BTCPayServer.Controllers;
 using BTCPayServer.Data;
 using BTCPayServer.Filters;
+using BTCPayServer.Plugins.MakePay.DigitalProducts.Filters;
 using BTCPayServer.Plugins.Emails.Services;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Models;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Services;
@@ -246,25 +247,25 @@ public abstract class DigitalDownloadsPublicControllerBase(
             StoreId = storeId,
             Settings = await repository.GetSettings(storeId),
             ReturnUrl = target,
-            Email = email?.Trim() ?? "",
+            Email = LoginEmailForDisplay(email),
             CodeSent = codeSent
         });
     }
 
     [HttpPost("login/request")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> RequestLoginCode(string storeId, string email, string? returnUrl, CancellationToken cancellationToken)
+    public async Task<IActionResult> RequestLoginCode(string storeId, string? email, string? returnUrl, CancellationToken cancellationToken)
     {
         if (await stores.FindStore(storeId) is null) return NotFound();
         var settings = await repository.GetSettings(storeId);
         var target = LocalReturn(returnUrl, PublicAction(storeId, nameof(Account)));
-        if (!settings.CustomerAccountsEnabled || !new EmailAddressAttribute().IsValid(email))
+        if (!settings.CustomerAccountsEnabled || !IsValidLoginEmail(email))
             return LoginError(storeId, settings, target, email, "Enter a valid email address.");
-        var normalizedEmail = CustomerAccessService.NormalizeEmail(email);
+        var normalizedEmail = CustomerAccessService.NormalizeEmail(email!);
         var remoteAddress = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
         if (!await loginCodeRateLimits.Allow(storeId, normalizedEmail, remoteAddress, cancellationToken))
-            return StatusCode(StatusCodes.Status429TooManyRequests);
-        var created = access.CreateChallenge(email, settings.LoginCodeMinutes);
+            return TooManyRequests();
+        var created = access.CreateChallenge(email!, settings.LoginCodeMinutes);
         await repository.SaveLoginChallenge(storeId, created.Challenge);
         try
         {
@@ -274,35 +275,56 @@ public abstract class DigitalDownloadsPublicControllerBase(
                 .Replace("{Code}", E(created.Code), StringComparison.Ordinal)
                 .Replace("{Minutes}", settings.LoginCodeMinutes.ToString(), StringComparison.Ordinal);
             var subject = settings.LoginEmailSubject.Replace("{StoreName}", settings.StorefrontTitle, StringComparison.Ordinal);
-            (await emailFactory.GetEmailSender(storeId)).SendEmail(MailboxAddress.Parse(email.Trim()), subject, body);
+            (await emailFactory.GetEmailSender(storeId)).SendEmail(MailboxAddress.Parse(email!.Trim()), subject, body);
         }
         catch
         {
             return LoginError(storeId, settings, target, email, "The sign-in email could not be sent. Ask the merchant to check the BTCPay store email settings.");
         }
-        return Redirect(PublicAction(storeId, nameof(Login), new { returnUrl = target, email = email.Trim(), codeSent = true }));
+        return Redirect(PublicAction(storeId, nameof(Login), new { returnUrl = target, email = email!.Trim(), codeSent = true }));
     }
 
     [HttpPost("login/verify")]
     [ValidateAntiForgeryToken]
-    public async Task<IActionResult> VerifyLoginCode(string storeId, string email, string code, string? returnUrl)
+    public async Task<IActionResult> VerifyLoginCode(
+        string storeId,
+        string? email,
+        string? code,
+        string? returnUrl,
+        CancellationToken cancellationToken)
     {
+        var remoteAddress = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var rateLimitEmail = IsValidLoginEmail(email)
+            ? CustomerAccessService.NormalizeEmail(email!)
+            : "invalid";
+        if (!await loginCodeRateLimits.AllowVerification(
+                storeId,
+                rateLimitEmail,
+                remoteAddress,
+                cancellationToken))
+            return TooManyRequests();
         if (await stores.FindStore(storeId) is null) return NotFound();
         var settings = await repository.GetSettings(storeId);
         var target = LocalReturn(returnUrl, PublicAction(storeId, nameof(Account)));
-        if (!new EmailAddressAttribute().IsValid(email)) return LoginError(storeId, settings, target, email, "Enter a valid email address.");
-        var normalized = CustomerAccessService.NormalizeEmail(email);
-        var challenge = await repository.GetLatestLoginChallenge(storeId, normalized);
+        if (!IsValidLoginEmail(email))
+            return LoginError(storeId, settings, target, email, "Enter a valid email address.");
+        if (!IsValidLoginCode(code))
+            return LoginError(storeId, settings, target, email, "That code is invalid or expired. Request a new code and try again.", true);
+        var normalized = CustomerAccessService.NormalizeEmail(email!);
         var verified = false;
-        if (challenge is not null)
+        await repository.UpdateLatestLoginChallenge(storeId, normalized, current =>
         {
-            await repository.UpdateLoginChallenge(storeId, challenge.Id, current =>
+            if (access.Verify(current, code!))
             {
-                if (access.Verify(current, code)) { current.ConsumedAt = DateTimeOffset.UtcNow; verified = true; }
-                else current.Attempts++;
-                return true;
-            });
-        }
+                current.ConsumedAt = DateTimeOffset.UtcNow;
+                verified = true;
+            }
+            else
+            {
+                current.Attempts = Math.Min(CustomerAccessService.MaxLoginAttempts, current.Attempts + 1);
+            }
+            return true;
+        });
         if (!verified) return LoginError(storeId, settings, target, email, "That code is invalid or expired. Request a new code and try again.", true);
         Response.Cookies.Append(SessionCookie(storeId), access.CreateSession(storeId, normalized, settings.CustomerSessionHours), CookieOptions(settings.CustomerSessionHours));
         return Redirect(target);
@@ -318,6 +340,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
 
     [HttpPost("checkout")]
     [ValidateAntiForgeryToken]
+    [PrivateNoStore]
     public async Task<IActionResult> Checkout(string storeId, CancellationToken cancellationToken)
     {
         var email = CustomerEmail(storeId);
@@ -363,6 +386,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("checkout/{checkoutId}/payment")]
+    [PrivateNoStore]
     public async Task<IActionResult> Payment(string storeId, string checkoutId, string? accessToken)
     {
         var checkout = await repository.GetCheckout(storeId, checkoutId);
@@ -372,7 +396,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("checkout/{checkoutId}/status")]
-    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [PrivateNoStore]
     public async Task<IActionResult> CheckoutStatus(string storeId, string checkoutId, string? accessToken)
     {
         var checkout = await repository.GetCheckout(storeId, checkoutId);
@@ -386,6 +410,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("purchase/{checkoutId}")]
+    [PrivateNoStore]
     public async Task<IActionResult> Purchase(string storeId, string checkoutId, string? accessToken)
     {
         var checkout = await repository.GetCheckout(storeId, checkoutId);
@@ -404,6 +429,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("account")]
+    [PrivateNoStore]
     public async Task<IActionResult> Account(string storeId)
     {
         var email = CustomerEmail(storeId);
@@ -457,6 +483,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("order/{orderId}")]
+    [PrivateNoStore]
     public async Task<IActionResult> Order(string storeId, string orderId, string? accessToken)
     {
         var order = await repository.GetOrder(storeId, orderId);
@@ -477,12 +504,14 @@ public abstract class DigitalDownloadsPublicControllerBase(
     }
 
     [HttpGet("order/{orderId}/file")]
+    [PrivateNoStore]
     public async Task<IActionResult> Download(string storeId, string orderId, string token, CancellationToken cancellationToken)
     {
         return await ServePurchasedMedia(storeId, orderId, token, inline: false, cancellationToken);
     }
 
     [HttpGet("order/{orderId}/stream")]
+    [PrivateNoStore]
     public async Task<IActionResult> Stream(string storeId, string orderId, string token, CancellationToken cancellationToken)
     {
         return await ServePurchasedMedia(storeId, orderId, token, inline: true, cancellationToken);
@@ -502,8 +531,25 @@ public abstract class DigitalDownloadsPublicControllerBase(
     private CookieOptions CookieOptions(int hours) => new() { HttpOnly = true, IsEssential = true, Secure = Request.IsHttps, SameSite = SameSiteMode.Lax, MaxAge = TimeSpan.FromHours(hours), Path = "/" };
     private string LocalReturn(string? value, string fallback) => !string.IsNullOrWhiteSpace(value) && Url.IsLocalUrl(value) ? value : fallback;
 
-    private IActionResult LoginError(string storeId, DigitalDownloadsSettings settings, string returnUrl, string email, string error, bool codeSent = false) =>
-        View("~/Views/DigitalDownloads/Public/Login.cshtml", new CustomerLoginViewModel { StoreId = storeId, Settings = settings, ReturnUrl = returnUrl, Email = email.Trim(), CodeSent = codeSent, Error = error });
+    internal static bool IsValidLoginEmail(string? email) =>
+        email is { Length: > 0 and <= CustomerAccessService.MaxEmailLength } &&
+        new EmailAddressAttribute().IsValid(email);
+
+    internal static bool IsValidLoginCode(string? code) =>
+        code is { Length: CustomerAccessService.LoginCodeLength } &&
+        code.All(character => character is >= '0' and <= '9');
+
+    internal static string LoginEmailForDisplay(string? email) =>
+        email is { Length: <= CustomerAccessService.MaxEmailLength } ? email.Trim() : "";
+
+    private IActionResult TooManyRequests()
+    {
+        Response.Headers.RetryAfter = "60";
+        return StatusCode(StatusCodes.Status429TooManyRequests);
+    }
+
+    private IActionResult LoginError(string storeId, DigitalDownloadsSettings settings, string returnUrl, string? email, string error, bool codeSent = false) =>
+        View("~/Views/DigitalDownloads/Public/Login.cshtml", new CustomerLoginViewModel { StoreId = storeId, Settings = settings, ReturnUrl = returnUrl, Email = LoginEmailForDisplay(email), CodeSent = codeSent, Error = error });
 
     private async Task<IReadOnlyList<CustomerDownloadViewModel>> DownloadItems(string storeId, IEnumerable<string> orderIds)
     {

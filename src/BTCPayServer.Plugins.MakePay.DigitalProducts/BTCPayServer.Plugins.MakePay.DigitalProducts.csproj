@@ -7,7 +7,7 @@
     <Product>MakePay Digital Products for BTCPay Server</Product>
     <Description>Self-hosted storefront and protected fulfillment for files, ebooks, audio, video, photos, art, and software licenses.</Description>
     <AssemblyName>BTCPayServer.Plugins.MakePay.DigitalProducts</AssemblyName>
-    <Version>1.7.0</Version>
+    <Version>1.7.1</Version>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <AddRazorSupportForMvc>true</AddRazorSupportForMvc>
     <PreserveCompilationContext>false</PreserveCompilationContext>
