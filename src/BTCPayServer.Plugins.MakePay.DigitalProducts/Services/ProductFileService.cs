@@ -413,6 +413,7 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
         return new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
+            UseProxy = false,
             ConnectCallback = connector.ConnectAsync
         };
     }

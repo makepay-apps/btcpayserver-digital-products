@@ -2,6 +2,8 @@
 
 A self-hosted BTCPay Server plugin for selling digital media and generated software licenses from one branded storefront. Customers can combine products in one cart, sign in with a one-time email code, pay through BTCPay's JavaScript checkout modal, and return to a private purchase library.
 
+Version 1.7.1 ensures the indexed record schema is created by BTCPay's normal startup migration pipeline, safely reconciles records created during a downgrade without overwriting newer database state, and serializes legacy imports across server nodes. It also bounds and rate-limits passwordless verification, avoids writes for terminal challenges, rate-limits the legacy license invoice route, marks secret-bearing customer responses private and non-cacheable, and disables proxy routing for DNS-pinned remote-file connections.
+
 Version 1.7.0 hardens public delivery and prepares the plugin for high-volume stores. Legacy order pages now require an opaque access token or the authenticated buyer session, remote-file connections pin the DNS answer validated at socket-connect time, login-code email has independent global IP, store, and recipient limits, orders and licenses use an indexed and paginated plugin database with automatic migration from prior store-setting collections, and license activation uses optimistic concurrency so simultaneous requests cannot exceed the configured limit.
 
 Version 1.6.4 introduces a dedicated MakePay Digital Products identity across the BTCPay sidebar, marketplace listing, and documentation-site favicon family. The compact document-and-download mark is vector-native, inherits BTCPay navigation states, and remains legible from 16-pixel browser icons through 512-pixel listing artwork.

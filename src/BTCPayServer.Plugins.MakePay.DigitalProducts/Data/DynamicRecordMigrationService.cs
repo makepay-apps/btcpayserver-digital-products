@@ -1,14 +1,14 @@
 #nullable enable
 using System.Collections.Concurrent;
-using BTCPayServer.Services.Stores;
+using Microsoft.EntityFrameworkCore;
 
 namespace BTCPayServer.Plugins.MakePay.DigitalProducts.Data;
 
 public sealed class DynamicRecordMigrationService(
-    StoreRepository stores,
+    IDbContextFactory<DigitalProductsDbContext> contexts,
     DigitalRecordStore records)
 {
-    public const string StateKey = "MakePay.DigitalProducts.DynamicRecordsMigration";
+    private const string LockNamespace = "MakePay.DigitalProducts.DynamicRecordsMigration";
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _completed = new(StringComparer.OrdinalIgnoreCase);
 
@@ -22,28 +22,48 @@ public sealed class DynamicRecordMigrationService(
     {
         var completionKey = $"{storeId}:{kind}";
         if (_completed.ContainsKey(completionKey)) return;
-        // Serialize all kind markers for a store so concurrent first-use migrations
-        // cannot overwrite each other's completed-state update.
+        // Serialize first use inside one process before taking the database lock.
         var gate = _locks.GetOrAdd(storeId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync();
         try
         {
             if (_completed.ContainsKey(completionKey)) return;
-            var state = await stores.GetSettingAsync<DynamicRecordMigrationState>(storeId, StateKey) ?? new();
-            if (state.Completed.Contains(kind.ToString(), StringComparer.Ordinal))
+
+            // The in-process gate is only an optimization. The advisory lock is
+            // the cross-node serialization boundary and must be acquired before
+            // reading a legacy snapshot. One key is used for every kind in a
+            // store so all migration work for that store is serialized.
+            await using var strategyContext = await contexts.CreateDbContextAsync();
+            var strategy = strategyContext.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
             {
-                _completed[completionKey] = 0;
-                return;
-            }
+                await using var lockContext = await contexts.CreateDbContextAsync();
+                await using var transaction = await lockContext.Database.BeginTransactionAsync();
+                var lockKey = $"{LockNamespace}:{storeId}";
+                await lockContext.Database.ExecuteSqlInterpolatedAsync(
+                    $"""
+                     SELECT pg_catalog.pg_advisory_xact_lock(
+                         pg_catalog.hashtextextended({lockKey}, 0::bigint));
+                     """);
 
-            foreach (var value in await loadLegacy())
-                await records.Save(storeId, kind, id(value), value, metadata(value));
+                var legacy = await loadLegacy();
+                foreach (var value in legacy)
+                    await records.InsertIfAbsent(
+                        storeId,
+                        kind,
+                        id(value),
+                        value,
+                        metadata(value));
 
-            // The database writes are idempotent. Clear the old blob only after all
-            // rows are durable, then record completion so interrupted migrations retry.
-            await clearLegacy();
-            state.Completed.Add(kind.ToString());
-            await stores.UpdateSetting(storeId, StateKey, state);
+                // Legacy collection emptiness is the durable completion
+                // signal. If any insert or clear fails, the process cache is
+                // not set and the insert-only replay safely retries.
+                if (legacy.Count > 0)
+                    await clearLegacy();
+
+                await transaction.CommitAsync();
+            });
+
             _completed[completionKey] = 0;
         }
         finally
@@ -51,9 +71,4 @@ public sealed class DynamicRecordMigrationService(
             gate.Release();
         }
     }
-}
-
-public sealed class DynamicRecordMigrationState
-{
-    public List<string> Completed { get; set; } = [];
 }

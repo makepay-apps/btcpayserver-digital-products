@@ -10,7 +10,7 @@ public sealed class CombinedPluginTests
     [Fact]
     public void Release_version_metadata_is_synchronized()
     {
-        const string expected = "1.7.0";
+        const string expected = "1.7.1";
         var project = File.ReadAllText(CustomDomainGuideTests.RepositoryFile(
             "src", "BTCPayServer.Plugins.MakePay.DigitalProducts",
             "BTCPayServer.Plugins.MakePay.DigitalProducts.csproj"));

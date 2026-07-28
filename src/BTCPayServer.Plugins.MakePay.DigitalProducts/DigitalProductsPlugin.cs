@@ -1,6 +1,7 @@
 #nullable enable
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Models;
+using BTCPayServer.Data;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Data;
 using BTCPayServer.Plugins.MakePay.DigitalProducts.Services;
 using BTCPayServer.Plugins.MakePay.LicenseManager.Services;
@@ -13,7 +14,7 @@ namespace BTCPayServer.Plugins.MakePay.DigitalProducts;
 
 public sealed class DigitalProductsPlugin : BaseBTCPayServerPlugin
 {
-    public const string PluginVersion = "1.7.0";
+    public const string PluginVersion = "1.7.1";
     public const string SettingsKey = "MakePay.DigitalDownloads.Settings";
     public const string CatalogKey = "MakePay.DigitalDownloads.Catalog";
     public const string OrdersKey = "MakePay.DigitalDownloads.Orders";
@@ -34,7 +35,7 @@ public sealed class DigitalProductsPlugin : BaseBTCPayServerPlugin
         services.AddSingleton<DigitalProductsDbContextFactory>();
         services.AddSingleton<IDbContextFactory<DigitalProductsDbContext>>(provider =>
             provider.GetRequiredService<DigitalProductsDbContextFactory>());
-        services.AddMigration<DigitalProductsDbContext, CreateDigitalRecordsMigration>();
+        services.AddMigration<ApplicationDbContext, CreateDigitalRecordsMigration>();
         services.AddSingleton<DigitalRecordStore>();
         services.AddSingleton<DynamicRecordMigrationService>();
         services.AddSingleton<DigitalDownloadsRepository>();

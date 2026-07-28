@@ -5,10 +5,10 @@ using Microsoft.EntityFrameworkCore;
 namespace BTCPayServer.Plugins.MakePay.DigitalProducts.Data;
 
 public sealed class CreateDigitalRecordsMigration()
-    : MigrationBase<DigitalProductsDbContext>("20260725000000_makepay_digital_records")
+    : MigrationBase<ApplicationDbContext>("20260725000000_makepay_digital_records")
 {
     public override Task MigrateAsync(
-        DigitalProductsDbContext dbContext,
+        ApplicationDbContext dbContext,
         CancellationToken cancellationToken) =>
         dbContext.Database.ExecuteSqlRawAsync(
             DigitalRecordsSchema.CreateSql,
