@@ -20,15 +20,15 @@ public sealed class DigitalProductsDbContext(DbContextOptions<DigitalProductsDbC
         var record = builder.Entity<DigitalRecordData>();
         record.ToTable("Records");
         record.HasKey(value => new { value.StoreId, value.Kind, value.Id });
-        record.Property(value => value.Kind).HasConversion<string>().HasMaxLength(32);
-        record.Property(value => value.StoreId).HasMaxLength(64);
-        record.Property(value => value.Id).HasMaxLength(128);
-        record.Property(value => value.BuyerEmail).HasMaxLength(320);
-        record.Property(value => value.InvoiceId).HasMaxLength(128);
-        record.Property(value => value.LookupKey).HasMaxLength(256);
-        record.Property(value => value.ProductId).HasMaxLength(128);
-        record.Property(value => value.Status).HasMaxLength(32);
-        record.Property(value => value.DisplayName).HasMaxLength(240);
+        record.Property(value => value.Kind).HasConversion<string>().HasMaxLength(DigitalRecordData.KindMaxLength);
+        record.Property(value => value.StoreId).HasMaxLength(DigitalRecordData.StoreIdMaxLength);
+        record.Property(value => value.Id).HasMaxLength(DigitalRecordData.IdMaxLength);
+        record.Property(value => value.BuyerEmail).HasMaxLength(DigitalRecordData.BuyerEmailMaxLength);
+        record.Property(value => value.InvoiceId).HasMaxLength(DigitalRecordData.InvoiceIdMaxLength);
+        record.Property(value => value.LookupKey).HasMaxLength(DigitalRecordData.LookupKeyMaxLength);
+        record.Property(value => value.ProductId).HasMaxLength(DigitalRecordData.ProductIdMaxLength);
+        record.Property(value => value.Status).HasMaxLength(DigitalRecordData.StatusMaxLength);
+        record.Property(value => value.DisplayName).HasMaxLength(DigitalRecordData.DisplayNameMaxLength);
         record.Property(value => value.Version).IsConcurrencyToken();
         record.HasIndex(value => new { value.StoreId, value.Kind, value.CreatedAt });
         record.HasIndex(value => new { value.StoreId, value.Kind, value.BuyerEmail, value.CreatedAt });
@@ -63,6 +63,16 @@ public enum DigitalRecordKind
 
 public sealed class DigitalRecordData
 {
+    internal const int StoreIdMaxLength = 64;
+    internal const int KindMaxLength = 32;
+    internal const int IdMaxLength = 128;
+    internal const int BuyerEmailMaxLength = 320;
+    internal const int InvoiceIdMaxLength = 128;
+    internal const int LookupKeyMaxLength = 256;
+    internal const int ProductIdMaxLength = 128;
+    internal const int StatusMaxLength = 32;
+    internal const int DisplayNameMaxLength = 240;
+
     public string StoreId { get; set; } = "";
     public DigitalRecordKind Kind { get; set; }
     public string Id { get; set; } = "";

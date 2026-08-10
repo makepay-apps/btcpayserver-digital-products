@@ -1,12 +1,12 @@
 {
   "Identifier": "BTCPayServer.Plugins.MakePay.DigitalProducts",
   "Name": "MakePay Digital Products",
-  "Version": "1.7.1.0",
+  "Version": "1.7.2.0",
   "Description": "Editable storefront and protected fulfillment for files, ebooks, audio, video, photos, art, and software licenses.",
   "SystemPlugin": false,
   "Dependencies": [{ "Identifier": "BTCPayServer", "Condition": ">=2.3.5" }],
-  "Documentation": "https://github.com/makepay-io/btcpayserver-digital-products",
-  "Source": "https://github.com/makepay-io/btcpayserver-digital-products",
+  "Documentation": "https://github.com/makepay-apps/btcpayserver-digital-products",
+  "Source": "https://github.com/makepay-apps/btcpayserver-digital-products",
   "Author": "MakePay.io",
   "AuthorLink": "https://makepay.io"
 }

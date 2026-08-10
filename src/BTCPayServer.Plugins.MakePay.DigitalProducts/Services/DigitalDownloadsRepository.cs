@@ -107,7 +107,10 @@ public sealed class DigitalDownloadsRepository(
         var result = await records.Page<DigitalOrder>(
             storeId,
             DigitalRecordKind.DigitalOrder,
-            new DigitalRecordQuery(search, productId, selectedStatus, page, pageSize));
+            new DigitalRecordQuery(search, productId, selectedStatus, page, pageSize),
+            value => new DigitalRecordProductOption(
+                value.ProductId,
+                value.ProductSnapshot?.Name ?? value.ProductId));
         var options = result.Products
             .Concat(products.Select(value => new DigitalRecordProductOption(value.Id, value.Name)))
             .GroupBy(value => value.Id, StringComparer.OrdinalIgnoreCase)
@@ -121,7 +124,7 @@ public sealed class DigitalDownloadsRepository(
             ProductOptions = options,
             PageSizeOptions = Array.AsReadOnly<int>([10, 25, 50, 100]),
             Search = search?.Trim() ?? "",
-            ProductId = productId?.Trim() ?? "",
+            ProductId = productId ?? "",
             Status = selectedStatus is null ? null : Enum.Parse<DigitalOrderStatus>(selectedStatus),
             Page = result.Page,
             PageSize = result.PageSize,

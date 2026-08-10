@@ -383,6 +383,21 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
         if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
         {
             var v6 = address.GetAddressBytes();
+            // Reject deprecated IPv4-compatible aliases and re-apply the IPv4
+            // policy to the well-known NAT64 prefix. This prevents alternate
+            // textual forms from bypassing the resolved-address boundary.
+            if (v6.Take(12).All(value => value == 0)) return false; // ::/96
+            if (v6.Take(8).All(value => value == 0) &&
+                v6[8] == 0xFF && v6[9] == 0xFF && v6[10] == 0 && v6[11] == 0)
+                return false; // ::ffff:0:0:0/96 (IPv4-translatable prefix)
+            if (v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xFF && v6[3] == 0x9B &&
+                v6.Skip(4).Take(8).All(value => value == 0))
+                return IsPublicAddress(new IPAddress(v6[^4..])); // 64:ff9b::/96
+            if (v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xFF && v6[3] == 0x9B &&
+                v6[4] == 0x00 && v6[5] == 0x01)
+                return false; // 64:ff9b:1::/48 (local-use translation prefix)
+            if (v6[0] == 0x20 && v6[1] == 0x02)
+                return false; // 2002::/16 (deprecated 6to4)
             if (address.IsIPv6LinkLocal || address.IsIPv6SiteLocal || address.IsIPv6Multicast || (v6[0] & 0xFE) == 0xFC)
                 return false;
             // Documentation-only and discard-only IPv6 ranges are not routable
@@ -395,6 +410,12 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
         }
         var b = address.GetAddressBytes();
         return !(b[0] is 0 or 10 or 127 ||
+                 // Azure exposes host-local WireServer through this otherwise
+                 // public-looking virtual IP in every Azure region and cloud.
+                 b[0] == 168 && b[1] == 63 && b[2] == 129 && b[3] == 16 ||
+                 // Equinix Metal exposes host-local metadata through this
+                 // otherwise public-looking address.
+                 b[0] == 147 && b[1] == 75 && b[2] == 207 && b[3] == 243 ||
                  b[0] == 100 && b[1] is >= 64 and <= 127 ||
                  b[0] == 169 && b[1] == 254 ||
                  b[0] == 172 && b[1] is >= 16 and <= 31 ||
@@ -420,8 +441,15 @@ public sealed class ProductFileService(HttpClient httpClient, IOptions<DataDirec
 
     private static void ValidateRemoteUri(Uri uri)
     {
-        if (uri.Scheme is not ("http" or "https") || uri.IsLoopback)
+        if (uri.Scheme is not ("http" or "https") || uri.IsLoopback || IsCloudMetadataHost(uri.IdnHost))
             throw new InvalidOperationException("Private or non-HTTP origins are not allowed.");
+    }
+
+    internal static bool IsCloudMetadataHost(string host)
+    {
+        host = host.TrimEnd('.');
+        return host.Equals("metadata.platformequinix.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("metadata.packet.net", StringComparison.OrdinalIgnoreCase);
     }
 }
 

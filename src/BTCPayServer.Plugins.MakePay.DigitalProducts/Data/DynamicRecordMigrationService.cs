@@ -9,8 +9,8 @@ public sealed class DynamicRecordMigrationService(
     DigitalRecordStore records)
 {
     private const string LockNamespace = "MakePay.DigitalProducts.DynamicRecordsMigration";
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _completed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _completed = new(StringComparer.Ordinal);
 
     public async Task Ensure<T>(
         string storeId,
@@ -46,14 +46,23 @@ public sealed class DynamicRecordMigrationService(
                          pg_catalog.hashtextextended({lockKey}, 0::bigint));
                      """);
 
+                // v1.7.1 stored every in-range projection verbatim. Relocate
+                // the tiny reserved-key shape before importing legacy blobs so
+                // the new disjoint encoding cannot hide or collide with it.
+                await records.ReindexReservedKeys(storeId, kind, id, metadata);
+
                 var legacy = await loadLegacy();
                 foreach (var value in legacy)
+                {
+                    var logicalId = id(value);
                     await records.InsertIfAbsent(
                         storeId,
                         kind,
-                        id(value),
+                        logicalId,
                         value,
-                        metadata(value));
+                        metadata(value),
+                        id);
+                }
 
                 // Legacy collection emptiness is the durable completion
                 // signal. If any insert or clear fails, the process cache is
