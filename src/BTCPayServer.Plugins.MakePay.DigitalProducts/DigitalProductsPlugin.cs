@@ -14,7 +14,7 @@ namespace BTCPayServer.Plugins.MakePay.DigitalProducts;
 
 public sealed class DigitalProductsPlugin : BaseBTCPayServerPlugin
 {
-    public const string PluginVersion = "1.7.1";
+    public const string PluginVersion = "1.7.2";
     public const string SettingsKey = "MakePay.DigitalDownloads.Settings";
     public const string CatalogKey = "MakePay.DigitalDownloads.Catalog";
     public const string OrdersKey = "MakePay.DigitalDownloads.Orders";

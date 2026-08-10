@@ -1,4 +1,6 @@
 #nullable enable
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 
@@ -37,6 +39,10 @@ public sealed record DigitalRecordProductOption(string Id, string Name);
 public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContext> contexts)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    // This prefix is part of the persisted key format. Inputs matching the
+    // complete encoded shape are encoded too, so encoded and literal keys are
+    // disjoint. DynamicRecordMigrationService backfills pre-v1.7.2 raw rows.
+    private const string EncodedKeyPrefix = "~mpdp1~";
 
     public async Task<T?> Get<T>(
         string storeId,
@@ -44,6 +50,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         string id,
         CancellationToken cancellationToken = default)
     {
+        id = BoundExactKey(id, DigitalRecordData.IdMaxLength);
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var payload = await db.Records.AsNoTracking()
             .Where(value => value.StoreId == storeId && value.Kind == kind && value.Id == id)
@@ -58,6 +65,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         string invoiceId,
         CancellationToken cancellationToken = default)
     {
+        invoiceId = BoundExactKey(invoiceId, DigitalRecordData.InvoiceIdMaxLength);
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var payload = await db.Records.AsNoTracking()
             .Where(value => value.StoreId == storeId && value.Kind == kind && value.InvoiceId == invoiceId)
@@ -73,6 +81,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         string lookupKey,
         CancellationToken cancellationToken = default)
     {
+        lookupKey = BoundExactKey(lookupKey, DigitalRecordData.LookupKeyMaxLength);
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var payload = await db.Records.AsNoTracking()
             .Where(value => value.StoreId == storeId && value.Kind == kind && value.LookupKey == lookupKey)
@@ -110,6 +119,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         CancellationToken cancellationToken = default)
     {
         take = Math.Clamp(take, 1, 1000);
+        normalizedEmail = NormalizeEmail(normalizedEmail) ?? "";
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var payloads = await db.Records.AsNoTracking()
             .Where(value => value.StoreId == storeId && value.Kind == kind && value.BuyerEmail == normalizedEmail)
@@ -128,7 +138,8 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         CancellationToken cancellationToken = default)
     {
         var requested = ids.Where(value => !string.IsNullOrWhiteSpace(value))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(value => BoundExactKey(value, DigitalRecordData.IdMaxLength))
+            .Distinct(StringComparer.Ordinal)
             .Take(1000)
             .ToList();
         if (requested.Count == 0) return [];
@@ -151,8 +162,16 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var query = db.Records.AsNoTracking()
             .Where(value => value.StoreId == storeId && value.Kind == kind);
-        if (!string.IsNullOrWhiteSpace(productId)) query = query.Where(value => value.ProductId == productId);
-        if (!string.IsNullOrWhiteSpace(lookupKey)) query = query.Where(value => value.LookupKey == lookupKey);
+        if (!string.IsNullOrWhiteSpace(productId))
+        {
+            productId = BoundExactKey(productId, DigitalRecordData.ProductIdMaxLength);
+            query = query.Where(value => value.ProductId == productId);
+        }
+        if (!string.IsNullOrWhiteSpace(lookupKey))
+        {
+            lookupKey = BoundExactKey(lookupKey, DigitalRecordData.LookupKeyMaxLength);
+            query = query.Where(value => value.LookupKey == lookupKey);
+        }
         return await query.AnyAsync(cancellationToken);
     }
 
@@ -160,12 +179,13 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         string storeId,
         DigitalRecordKind kind,
         DigitalRecordQuery request,
+        Func<T, DigitalRecordProductOption?>? productOption = null,
         CancellationToken cancellationToken = default)
     {
         var pageSize = request.PageSize is 10 or 25 or 50 or 100 ? request.PageSize : 25;
         var search = Normalize(request.Search, 200);
-        var productId = Normalize(request.ProductId, 128);
-        var status = Normalize(request.Status, 32);
+        var productId = NormalizeExactFilter(request.ProductId, DigitalRecordData.ProductIdMaxLength);
+        var status = Normalize(request.Status, DigitalRecordData.StatusMaxLength);
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         var all = db.Records.AsNoTracking()
             .Where(value => value.StoreId == storeId && value.Kind == kind);
@@ -174,13 +194,30 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         var numericTotal = await all.SumAsync(value => value.NumericValue, cancellationToken);
         var productRows = await all
             .Where(value => value.ProductId != null)
-            .Select(value => new { value.ProductId, value.DisplayName })
-            .Distinct()
+            .GroupBy(value => new { value.ProductId, value.DisplayName })
+            .Select(group => new
+            {
+                group.Key.ProductId,
+                group.Key.DisplayName,
+                Payload = group.OrderByDescending(value => value.CreatedAt)
+                    .Select(value => value.Payload)
+                    .First()
+            })
             .OrderBy(value => value.DisplayName ?? value.ProductId)
             .Take(1000)
             .ToListAsync(cancellationToken);
         var products = productRows
-            .Select(value => new DigitalRecordProductOption(value.ProductId!, value.DisplayName ?? value.ProductId!))
+            .Select(value =>
+            {
+                if (productOption is not null && IsEncodedExactKey(value.ProductId!))
+                {
+                    var item = Deserialize<T>(value.Payload);
+                    if (item is not null && productOption(item) is { } original)
+                        return original;
+                }
+
+                return new DigitalRecordProductOption(value.ProductId!, value.DisplayName ?? value.ProductId!);
+            })
             .ToList();
 
         var filtered = all;
@@ -214,6 +251,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         DigitalRecordMetadata metadata,
         CancellationToken cancellationToken = default)
     {
+        id = BoundExactKey(id, DigitalRecordData.IdMaxLength);
         for (var attempt = 0; attempt < 5; attempt++)
         {
             await using var db = await contexts.CreateDbContextAsync(cancellationToken);
@@ -249,8 +287,11 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         string id,
         T value,
         DigitalRecordMetadata metadata,
+        Func<T, string> logicalId,
         CancellationToken cancellationToken = default)
     {
+        var originalId = id;
+        id = BoundExactKey(originalId, DigitalRecordData.IdMaxLength);
         var record = new DigitalRecordData
         {
             StoreId = storeId,
@@ -261,20 +302,106 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         Apply(record, value, metadata);
 
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
-        var inserted = await db.Database.ExecuteSqlInterpolatedAsync(
-            $$"""
-              INSERT INTO "BTCPayServer.Plugins.MakePay.DigitalProducts"."Records" (
-                  "StoreId", "Kind", "Id", "CreatedAt", "BuyerEmail",
-                  "InvoiceId", "LookupKey", "ProductId", "Status",
-                  "DisplayName", "NumericValue", "SearchText", "Payload", "Version")
-              VALUES (
-                  {{record.StoreId}}, {{record.Kind.ToString()}}, {{record.Id}}, {{record.CreatedAt}}, {{record.BuyerEmail}},
-                  {{record.InvoiceId}}, {{record.LookupKey}}, {{record.ProductId}}, {{record.Status}},
-                  {{record.DisplayName}}, {{record.NumericValue}}, {{record.SearchText}}, {{record.Payload}}, {{record.Version}})
-              ON CONFLICT ("StoreId", "Kind", "Id") DO NOTHING;
-              """,
-            cancellationToken);
-        return inserted == 1;
+        var inserted = await InsertRowIfAbsent(db, record, cancellationToken);
+        if (inserted == 1) return true;
+
+        var existingPayload = await db.Records.AsNoTracking()
+            .Where(value => value.StoreId == storeId && value.Kind == kind && value.Id == id)
+            .Select(value => value.Payload)
+            .SingleAsync(cancellationToken);
+        var existing = Deserialize<T>(existingPayload);
+        if (existing is null || !string.Equals(logicalId(existing), originalId, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "The legacy record's indexed ID conflicts with a different record. The legacy collection was preserved.");
+        return false;
+    }
+
+    internal async Task ReindexReservedKeys<T>(
+        string storeId,
+        DigitalRecordKind kind,
+        Func<T, string> logicalId,
+        Func<T, DigitalRecordMetadata> metadata,
+        CancellationToken cancellationToken = default)
+    {
+        List<DigitalRecordData> candidates;
+        await using (var snapshot = await contexts.CreateDbContextAsync(cancellationToken))
+        {
+            candidates = await snapshot.Records.AsNoTracking()
+                .Where(value => value.StoreId == storeId && value.Kind == kind &&
+                    (value.Id.StartsWith(EncodedKeyPrefix) ||
+                     value.BuyerEmail != null && value.BuyerEmail.StartsWith(EncodedKeyPrefix) ||
+                     value.InvoiceId != null && value.InvoiceId.StartsWith(EncodedKeyPrefix) ||
+                     value.LookupKey != null && value.LookupKey.StartsWith(EncodedKeyPrefix) ||
+                     value.ProductId != null && value.ProductId.StartsWith(EncodedKeyPrefix)))
+                .ToListAsync(cancellationToken);
+        }
+
+        foreach (var source in candidates)
+        {
+            var item = Deserialize<T>(source.Payload);
+            if (item is null) continue;
+
+            var expectedId = BoundExactKey(logicalId(item), DigitalRecordData.IdMaxLength);
+            var expected = new DigitalRecordData
+            {
+                StoreId = storeId,
+                Kind = kind,
+                Id = expectedId,
+                Version = source.Version + 1
+            };
+            Apply(expected, item, metadata(item));
+            // Reindexing must never rewrite the authoritative payload.
+            expected.Payload = source.Payload;
+
+            var projectionChanged = source.Id != expected.Id ||
+                                    source.BuyerEmail != expected.BuyerEmail ||
+                                    source.InvoiceId != expected.InvoiceId ||
+                                    source.LookupKey != expected.LookupKey ||
+                                    source.ProductId != expected.ProductId;
+            if (!projectionChanged) continue;
+
+            await using var db = await contexts.CreateDbContextAsync(cancellationToken);
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            if (source.Id != expected.Id)
+            {
+                var inserted = await InsertRowIfAbsent(db, expected, cancellationToken);
+                if (inserted == 0)
+                {
+                    var existingPayload = await db.Records.AsNoTracking()
+                        .Where(value => value.StoreId == storeId && value.Kind == kind && value.Id == expected.Id)
+                        .Select(value => value.Payload)
+                        .SingleAsync(cancellationToken);
+                    var existing = Deserialize<T>(existingPayload);
+                    if (existing is null ||
+                        !string.Equals(logicalId(existing), logicalId(item), StringComparison.Ordinal))
+                        throw new InvalidOperationException(
+                            "An existing indexed record conflicts with the reserved-key compatibility backfill.");
+                }
+
+                var deleted = await db.Records
+                    .Where(value => value.StoreId == storeId && value.Kind == kind &&
+                                    value.Id == source.Id && value.Version == source.Version)
+                    .ExecuteDeleteAsync(cancellationToken);
+                if (deleted != 1)
+                    throw new DbUpdateConcurrencyException(
+                        "The indexed record changed while its reserved key was being backfilled.");
+            }
+            else
+            {
+                var current = await db.Records.SingleAsync(
+                    value => value.StoreId == storeId && value.Kind == kind && value.Id == source.Id,
+                    cancellationToken);
+                if (current.Version != source.Version)
+                    throw new DbUpdateConcurrencyException(
+                        "The indexed record changed while its projections were being backfilled.");
+                Apply(current, item, metadata(item));
+                current.Payload = source.Payload;
+                current.Version++;
+                await db.SaveChangesAsync(cancellationToken);
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+        }
     }
 
     public async Task<T?> Update<T>(
@@ -285,6 +412,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         Func<T, DigitalRecordMetadata> metadata,
         CancellationToken cancellationToken = default)
     {
+        id = BoundExactKey(id, DigitalRecordData.IdMaxLength);
         for (var attempt = 0; attempt < 10; attempt++)
         {
             await using var db = await contexts.CreateDbContextAsync(cancellationToken);
@@ -315,6 +443,7 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
         string id,
         CancellationToken cancellationToken = default)
     {
+        id = BoundExactKey(id, DigitalRecordData.IdMaxLength);
         await using var db = await contexts.CreateDbContextAsync(cancellationToken);
         await db.Records
             .Where(value => value.StoreId == storeId && value.Kind == kind && value.Id == id)
@@ -325,15 +454,35 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
     {
         record.CreatedAt = metadata.CreatedAt;
         record.BuyerEmail = NormalizeEmail(metadata.BuyerEmail);
-        record.InvoiceId = metadata.InvoiceId;
-        record.LookupKey = metadata.LookupKey;
-        record.ProductId = metadata.ProductId;
-        record.Status = metadata.Status;
-        record.DisplayName = metadata.DisplayName;
+        record.InvoiceId = BoundOptionalExactKey(metadata.InvoiceId, DigitalRecordData.InvoiceIdMaxLength);
+        record.LookupKey = BoundOptionalExactKey(metadata.LookupKey, DigitalRecordData.LookupKeyMaxLength);
+        record.ProductId = BoundOptionalExactKey(metadata.ProductId, DigitalRecordData.ProductIdMaxLength);
+        record.Status = BoundProjection(metadata.Status, DigitalRecordData.StatusMaxLength);
+        record.DisplayName = BoundProjection(metadata.DisplayName, DigitalRecordData.DisplayNameMaxLength);
         record.NumericValue = metadata.NumericValue;
-        record.SearchText = (metadata.SearchText ?? "").ToLowerInvariant();
+        record.SearchText = (metadata.SearchText ?? "")
+            .Replace("\0", "", StringComparison.Ordinal)
+            .ToLowerInvariant();
         record.Payload = JsonSerializer.Serialize(value, JsonOptions);
     }
+
+    private static Task<int> InsertRowIfAbsent(
+        DigitalProductsDbContext db,
+        DigitalRecordData record,
+        CancellationToken cancellationToken) =>
+        db.Database.ExecuteSqlInterpolatedAsync(
+            $$"""
+              INSERT INTO "BTCPayServer.Plugins.MakePay.DigitalProducts"."Records" (
+                  "StoreId", "Kind", "Id", "CreatedAt", "BuyerEmail",
+                  "InvoiceId", "LookupKey", "ProductId", "Status",
+                  "DisplayName", "NumericValue", "SearchText", "Payload", "Version")
+              VALUES (
+                  {{record.StoreId}}, {{record.Kind.ToString()}}, {{record.Id}}, {{record.CreatedAt}}, {{record.BuyerEmail}},
+                  {{record.InvoiceId}}, {{record.LookupKey}}, {{record.ProductId}}, {{record.Status}},
+                  {{record.DisplayName}}, {{record.NumericValue}}, {{record.SearchText}}, {{record.Payload}}, {{record.Version}})
+              ON CONFLICT ("StoreId", "Kind", "Id") DO NOTHING;
+              """,
+            cancellationToken);
 
     private static T? Deserialize<T>(string? payload) =>
         string.IsNullOrWhiteSpace(payload) ? default : JsonSerializer.Deserialize<T>(payload, JsonOptions);
@@ -342,9 +491,60 @@ public sealed class DigitalRecordStore(IDbContextFactory<DigitalProductsDbContex
     {
         value = value?.Trim();
         if (string.IsNullOrWhiteSpace(value)) return null;
-        return value.Length <= maximum ? value : value[..maximum];
+        return BoundProjection(value, maximum);
+    }
+
+    private static string? NormalizeExactFilter(string? value, int maximum)
+    {
+        return string.IsNullOrWhiteSpace(value) ? null : BoundExactKey(value, maximum);
     }
 
     private static string? NormalizeEmail(string? value) =>
-        string.IsNullOrWhiteSpace(value) ? null : value.Trim().ToLowerInvariant();
+        string.IsNullOrWhiteSpace(value)
+            ? null
+            : BoundExactKey(value.Trim().ToLowerInvariant(), DigitalRecordData.BuyerEmailMaxLength);
+
+    private static string BoundExactKey(string value, int maximum)
+    {
+        if (!value.Contains('\0') &&
+            !IsEncodedExactKey(value) &&
+            value.EnumerateRunes().Count() <= maximum)
+            return value;
+
+        var digest = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(value)))
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+        var encoded = EncodedKeyPrefix + digest;
+        if (encoded.Length > maximum)
+            throw new ArgumentOutOfRangeException(nameof(maximum), "The indexed-key column is too short for the persisted encoding.");
+        return encoded;
+    }
+
+    private static bool IsEncodedExactKey(string value) =>
+        value.Length == EncodedKeyPrefix.Length + 43 &&
+        value.StartsWith(EncodedKeyPrefix, StringComparison.Ordinal) &&
+        value.AsSpan(EncodedKeyPrefix.Length).IndexOfAnyExcept(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".AsSpan()) < 0;
+
+    private static string? BoundOptionalExactKey(string? value, int maximum) =>
+        value is null ? null : BoundExactKey(value, maximum);
+
+    private static string? BoundProjection(string? value, int maximum)
+    {
+        if (value is null) return null;
+        if (value.Contains('\0')) value = value.Replace("\0", "", StringComparison.Ordinal);
+        return value.EnumerateRunes().Count() <= maximum ? value : TakeRunes(value, maximum);
+    }
+
+    private static string TakeRunes(string value, int maximum)
+    {
+        var result = new StringBuilder(Math.Min(value.Length, Math.Max(0, maximum)));
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (maximum-- <= 0) break;
+            result.Append(rune);
+        }
+        return result.ToString();
+    }
 }

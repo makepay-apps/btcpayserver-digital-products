@@ -460,7 +460,7 @@ public abstract class DigitalDownloadsPublicControllerBase(
         var store = await stores.FindStore(storeId);
         var product = await repository.GetProduct(storeId, productId);
         if (store is null || product is null || !product.Active) return NotFound();
-        if (!new EmailAddressAttribute().IsValid(email)) return BadRequest("A valid delivery email is required.");
+        if (!IsValidLoginEmail(email)) return BadRequest("A valid delivery email is required.");
         var settings = await repository.GetSettings(storeId);
         var order = new DigitalOrder { StoreId = storeId, ProductId = product.Id, BuyerEmail = email.Trim(), PublicBaseUrl = await PublicBaseUrl(storeId), Status = DigitalOrderStatus.Pending, ProductSnapshot = DigitalProductSnapshot.From(product) };
         var accessToken = access.CreateOrderAccess(order);
